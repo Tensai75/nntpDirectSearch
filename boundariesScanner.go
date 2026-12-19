@@ -2,13 +2,14 @@ package nntpDirectSearch
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Tensai75/nntp"
-	"github.com/Tensai75/nntpPool"
 )
 
 // boundariesScanner holds state for concurrent boundary scans.
@@ -468,41 +469,58 @@ func (ds *DirectSearch) overview(overviewStart, overviewEnd uint) (results []nnt
 
 // boundariesScannerOverview fetches message overviews for the given range.
 func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.MessageOverview, error) {
-	ctx, cancel := context.WithCancel(ds.boundariesScanner.ctx)
+	ctx, cancel := context.WithTimeout(ds.boundariesScanner.ctx, time.Duration(ds.config.OverviewTimeout)*time.Second)
+	defer cancel()
 	messagesChannel := make(chan []nntp.MessageOverview, 1)
 	overviews := sync.WaitGroup{}
 	var lastError atomic.Value
-	conns := make([]*nntpPool.NNTPConn, ds.config.OverviewRetries)
-	for i := range ds.config.OverviewRetries {
-		idx := i
+	var timedOut atomic.Uint64
+	for range ds.config.OverviewRetries {
 		overviews.Go(func() {
-			var err error
-			conns[idx], err = ds.getConn(ctx)
+			conn, err := ds.getConn(ctx)
 			if err != nil {
 				select {
 				case <-ctx.Done():
 					return
 				default:
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						timedOut.Add(1)
+					}
 					lastError.Store(err.Error())
 					return
 				}
 			}
-			defer ds.pool.Put(conns[idx])
+			stop := interruptOnCancel(ctx, conn)
+			healthy := false
+			defer func() {
+				stop()
+				if !healthy || ctx.Err() != nil {
+					conn.SetDeadline(time.Now())
+					conn.Close()
+				} else if err := conn.SetDeadline(time.Time{}); err != nil {
+					conn.Close()
+				}
+				ds.pool.Put(conn)
+			}()
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			messages, err := conns[idx].Overview(int(begin), int(end))
+			messages, err := conn.Overview(int(begin), int(end))
 			if err != nil {
 				select {
 				case <-ctx.Done():
 					return
 				default:
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						timedOut.Add(1)
+					}
 					lastError.Store(err.Error())
 					return
 				}
 			}
+			healthy = true
 			select {
 			case <-ctx.Done():
 				return
@@ -517,8 +535,16 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 	}()
 	select {
 	case messageOverview, ok := <-messagesChannel:
-		cancel()
 		if !ok {
+			if timedOut.Load() == uint64(ds.config.OverviewRetries) {
+				return nil, ErrAllRequestsTimedOut
+			}
+			if ctx.Err() != nil {
+				if ctx.Err() == context.DeadlineExceeded {
+					return nil, ErrAllRequestsTimedOut
+				}
+				return nil, ctx.Err()
+			}
 			var err error
 			loadedError := lastError.Load()
 			if loadedError == nil {
@@ -530,12 +556,9 @@ func (ds *DirectSearch) boundariesScannerOverview(begin, end uint) ([]nntp.Messa
 			return nil, ErrAllRequestsFailed(err)
 		}
 		return messageOverview, nil
-	case <-time.After(time.Duration(ds.config.OverviewTimeout) * time.Second):
-		cancel()
-		for i := range ds.config.OverviewRetries {
-			if conns[i] != nil {
-				conns[i].Close()
-			}
+	case <-ctx.Done():
+		if ctx.Err() != context.DeadlineExceeded {
+			return nil, ctx.Err()
 		}
 		ds.log(fmt.Sprintf("All overview requests timed out for range %d - %d", begin, end))
 		return nil, ErrAllRequestsTimedOut

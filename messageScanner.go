@@ -170,13 +170,19 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 		}
 		select {
 		case <-ds.messageScanner.ctx.Done():
+			c.SetDeadline(time.Now())
+			c.Close()
 			ds.pool.Put(c)
 			return
 		default:
 		}
+		stop := interruptOnCancel(ds.messageScanner.ctx, c)
 		r, e := c.OverviewReader(int(first), int(last))
+		stop()
 		if e != nil {
 			lastErr = e
+			c.SetDeadline(time.Now())
+			c.Close()
 			ds.pool.Put(c)
 			continue
 		}
@@ -188,6 +194,8 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 	select {
 	case <-ds.messageScanner.ctx.Done():
 		if conn != nil {
+			conn.SetDeadline(time.Now())
+			conn.Close()
 			ds.pool.Put(conn)
 		}
 		return
@@ -208,85 +216,55 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 
 // overviewReader streams overview lines and dispatches matching entries.
 func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Reader, first, last, restart uint) {
-	type readResult struct {
-		line string
-		err  error
-	}
 	lineTimeout := time.Duration(ds.config.OverviewTimeout) * time.Second
-	resultChan := make(chan readResult, 1)
-	done := make(chan struct{})
-	timer := time.NewTimer(lineTimeout)
-	stopAndDrainTimer(timer)
-	defer stopAndDrainTimer(timer)
-
-	go func(r *bufio.Reader, out chan<- readResult, stop <-chan struct{}) {
-		defer close(out)
-		for {
-			line, err := r.ReadString('\n')
-			ds.messageScanner.bytesRead.Add(uint64(len(line)))
-			trimmedLine := strings.TrimSpace(line)
-			select {
-			case <-stop:
-				return
-			case out <- readResult{line: trimmedLine, err: err}:
-			}
-			// Important: terminate the reader goroutine on NNTP terminator/empty line
-			// so the natural return path below can safely reuse the connection without
-			// leaving a blocked ReadString running in the background.
-			if err != nil || trimmedLine == "." || trimmedLine == "" {
-				return
-			}
+	stop := interruptOnCancel(ds.messageScanner.ctx, conn)
+	healthy := false
+	defer func() {
+		stop()
+		if !healthy || ds.messageScanner.ctx.Err() != nil {
+			conn.SetDeadline(time.Now())
+			conn.Close()
+		} else if err := conn.SetDeadline(time.Time{}); err != nil {
+			conn.Close()
 		}
-	}(reader, resultChan, done)
-	defer close(done)
-
+		ds.pool.Put(conn)
+	}()
 	for i := uint(1); ; i++ {
 		select {
 		case <-ds.messageScanner.ctx.Done():
-			conn.Close()
-			ds.pool.Put(conn)
 			return
 		default:
 		}
-		timer.Reset(lineTimeout)
-		select {
-		case <-ds.messageScanner.ctx.Done():
-			stopAndDrainTimer(timer)
-			conn.Close()
-			ds.pool.Put(conn)
-			return
-		case result, ok := <-resultChan:
-			stopAndDrainTimer(timer)
-			if !ok {
-				conn.Close()
-				ds.pool.Put(conn)
-				return
-			}
-			if result.err != nil {
-				ds.log(fmt.Sprintf("Overview reader error at line %d for range %d - %d: %v", i, first, last, result.err))
+		err := conn.SetReadDeadline(time.Now().Add(lineTimeout))
+		var line string
+		if err == nil {
+			err = ds.messageScanner.ctx.Err()
+		}
+		if err == nil {
+			line, err = reader.ReadString('\n')
+			ds.messageScanner.bytesRead.Add(uint64(len(line)))
+		}
+		if err != nil {
+			ds.log(fmt.Sprintf("Overview reader error at line %d for range %d - %d: %v", i, first, last, err))
+			if ds.messageScanner.ctx.Err() == nil {
 				ds.maybeRestartOverviewScanner(i, first, last, restart)
-				conn.Close()
-				ds.pool.Put(conn)
-				return
 			}
-			if result.line == "." || result.line == "" {
-				// Safe to reuse without Close because the reader goroutine above
-				// self-terminates when it reads "." or "".
-				ds.pool.Put(conn)
-				return
-			}
-			if strings.Contains(strings.ToLower(result.line), ds.messageScanner.headerLower) {
-				ds.messageScanner.linesScannerChannel <- result.line
-			} else {
-				ds.messageScanner.messagesRead.Add(1)
-				ds.messageScanner.iterationNotifier.Enqueue()
-			}
-		case <-timer.C:
-			conn.Close()
-			ds.pool.Put(conn)
-			ds.log(fmt.Sprintf("Overview reader timeout at line %d for range %d - %d", i, first, last))
-			ds.maybeRestartOverviewScanner(i, first, last, restart)
 			return
+		}
+		line = strings.TrimSpace(line)
+		if line == "." || line == "" {
+			healthy = true
+			return
+		}
+		if strings.Contains(strings.ToLower(line), ds.messageScanner.headerLower) {
+			select {
+			case ds.messageScanner.linesScannerChannel <- line:
+			case <-ds.messageScanner.ctx.Done():
+				return
+			}
+		} else {
+			ds.messageScanner.messagesRead.Add(1)
+			ds.messageScanner.iterationNotifier.Enqueue()
 		}
 	}
 }

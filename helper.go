@@ -30,12 +30,39 @@ func (ds *DirectSearch) getConn(ctx context.Context) (*nntpPool.NNTPConn, error)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _, err = conn.Group(ds.group)
+	stop := interruptOnCancel(ctx, conn)
+	deadline := time.Now().Add(time.Duration(ds.config.OverviewTimeout) * time.Second)
+	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+		deadline = contextDeadline
+	}
+	err = conn.SetDeadline(deadline)
+	if err == nil {
+		err = ctx.Err()
+		if err == nil {
+			_, _, _, err = conn.Group(ds.group)
+		}
+	}
+	stop()
 	if err != nil {
+		conn.SetDeadline(time.Now())
+		conn.Close()
 		ds.pool.Put(conn)
 		return nil, err
 	}
 	return conn, nil
+}
+
+func interruptOnCancel(ctx context.Context, conn *nntpPool.NNTPConn) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		conn.SetDeadline(time.Now())
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
 }
 
 // calcMaxBoundariesScannerIterations estimates worst-case boundary scan steps.
@@ -116,19 +143,6 @@ func withinBoundaryTolerance(forFirst bool, targetDate, meanDate time.Time, tole
 
 	upperBound := meanDate.Add(tolerance)
 	return targetDate.After(meanDate) && (targetDate.Before(upperBound) || targetDate.Equal(upperBound))
-}
-
-// stopAndDrainTimer safely stops a timer and drains its channel to prevent leaks.
-func stopAndDrainTimer(timer *time.Timer) {
-	if timer == nil {
-		return
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
 }
 
 // callbackNotifier provides a non-blocking, non-dropping callback queue.
