@@ -37,6 +37,11 @@ type messageScanner struct {
 	reportErrorOnce        sync.Once
 	messagesRead           atomic.Uint64
 	bytesRead              atomic.Uint64
+	index                  *groupIndex
+	headerHashes           []uint64
+	headerUsable           bool
+	indexStats             IndexStats
+	blocksAdded            atomic.Int32
 }
 
 var (
@@ -90,6 +95,30 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 	}
 	ds.messageScanner.iterationNotifier = newCallbackNotifier(messageScannerCtx, iterationFunc)
 
+	// plan the overview ranges, skipping blocks the subject index rules out
+	var plans []indexPlan
+	if ds.config.IndexDir != "" {
+		ms := ds.messageScanner
+		pruneIndexDir(ds.config.IndexDir, ds.config.IndexMaxAge)
+		ms.index = loadGroupIndex(ds.config.IndexDir, ds.group, ds.config.IndexMaxBytes, ds.config.IndexMaxAge, uint64(ds.groupFirstArticle))
+		ms.headerHashes, ms.headerUsable = headerTokens(header)
+		plans, ms.indexStats = ds.planIndexedScan(firstMessage, lastMessage)
+		ds.log(fmt.Sprintf("Subject index: %d of %d blocks skipped", ms.indexStats.BlocksSkipped, ms.indexStats.BlocksTotal))
+		ms.iterationNotifier.EnqueueN(ms.indexStats.MessagesSkipped)
+		stopSaving := make(chan struct{})
+		var saver sync.WaitGroup
+		saver.Go(func() { ds.saveIndexPeriodically(stopSaving) })
+		defer func() {
+			close(stopSaving)
+			saver.Wait()
+			if err := ms.index.save(); err != nil {
+				ds.log(fmt.Sprintf("Saving the subject index failed: %v", err))
+			}
+		}()
+	} else {
+		plans = ds.chunkPlans(firstMessage, lastMessage, nil)
+	}
+
 	// start line scanners
 	ds.log("Starting line scanners")
 	for range 5 {
@@ -100,20 +129,14 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 
 	// start overview scanners
 	ds.log("Starting message overview scanners")
-	last := firstMessage - 1
-	first := firstMessage
-	for last < lastMessage {
-		first = last + 1
-		last = min(first+ds.config.Step-1, lastMessage)
+	for _, plan := range plans {
 		select {
 		case <-ds.messageScanner.ctx.Done():
 			return nil, ErrMessageScannerCancelled
 		case ds.messageScanner.overviewScannerLimiter <- struct{}{}:
-			f := first
-			l := last
 			ds.messageScanner.overviewScannerWG.Go(func() {
 				defer func() { <-ds.messageScanner.overviewScannerLimiter }()
-				ds.overviewScanner(f, l, 0)
+				ds.overviewScanner(plan.first, plan.last, 0, plan.builder)
 			})
 		}
 	}
@@ -154,7 +177,7 @@ func (ds *DirectSearch) MessageScanner(header string, firstMessage, lastMessage 
 }
 
 // overviewScanner acquires an overview reader for a message range.
-func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
+func (ds *DirectSearch) overviewScanner(first, last, restart uint, builder *blockBuilder) {
 	if restart > ds.config.OverviewRetries {
 		ds.reportMessageScannerError(ErrOverviewReaderFailed(ds.config.OverviewRetries, first, last))
 		return
@@ -210,12 +233,12 @@ func (ds *DirectSearch) overviewScanner(first, last, restart uint) {
 	// Some NNTP servers can return very long overview lines (>4KB default buffer)
 	largeReader := bufio.NewReaderSize(reader, 128*1024) // 128KB buffer
 
-	ds.overviewReader(conn, largeReader, first, last, restart)
+	ds.overviewReader(conn, largeReader, first, last, restart, builder)
 
 }
 
 // overviewReader streams overview lines and dispatches matching entries.
-func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Reader, first, last, restart uint) {
+func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Reader, first, last, restart uint, builder *blockBuilder) {
 	lineTimeout := time.Duration(ds.config.OverviewTimeout) * time.Second
 	stop := interruptOnCancel(ds.messageScanner.ctx, conn)
 	healthy := false
@@ -247,14 +270,21 @@ func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Re
 		if err != nil {
 			ds.log(fmt.Sprintf("Overview reader error at line %d for range %d - %d: %v", i, first, last, err))
 			if ds.messageScanner.ctx.Err() == nil {
-				ds.maybeRestartOverviewScanner(i, first, last, restart)
+				ds.maybeRestartOverviewScanner(i, first, last, restart, builder)
 			}
 			return
 		}
 		line = strings.TrimSpace(line)
 		if line == "." || line == "" {
 			healthy = true
+			if line == "." {
+				// Only the terminator proves the range was read completely.
+				ds.overviewRangeDone(builder)
+			}
 			return
+		}
+		if builder != nil {
+			builder.addSubject(overviewSubject(line))
 		}
 		if strings.Contains(strings.ToLower(line), ds.messageScanner.headerLower) {
 			select {
@@ -270,7 +300,7 @@ func (ds *DirectSearch) overviewReader(conn *nntpPool.NNTPConn, reader *bufio.Re
 }
 
 // maybeRestartOverviewScanner restarts the overview reader after a timeout.
-func (ds *DirectSearch) maybeRestartOverviewScanner(lineNumber, first, last, restart uint) {
+func (ds *DirectSearch) maybeRestartOverviewScanner(lineNumber, first, last, restart uint, builder *blockBuilder) {
 	if first+lineNumber-1 > last {
 		return
 	}
@@ -295,7 +325,7 @@ func (ds *DirectSearch) maybeRestartOverviewScanner(lineNumber, first, last, res
 		case ds.messageScanner.overviewScannerLimiter <- struct{}{}:
 		}
 		defer func() { <-ds.messageScanner.overviewScannerLimiter }()
-		ds.overviewScanner(f, l, r)
+		ds.overviewScanner(f, l, r, builder)
 	})
 }
 

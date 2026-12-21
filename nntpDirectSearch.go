@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/Tensai75/nntpPool"
 )
@@ -38,6 +39,21 @@ type DirectSearchConfig struct {
 	OverviewRetries            uint // Number of retries for overview requests.
 	BoundariesScannerStep      uint // Step size for boundaries scanner.
 	BoundariesScannerTolerance uint // Tolerance in seconds for boundaries scanner to consider a date close enough to target.
+	// IndexDir enables the subject index: one file per group in this directory. Use a
+	// dedicated directory per server, since article numbers differ between servers;
+	// old index files in it are deleted (see IndexMaxAge). Empty disables the index.
+	//
+	// The index stores whole subject words. Searches skip blocks only for headers
+	// with a word of 8+ characters, and assume the header starts and ends at a word
+	// boundary of the subject, as the names in NZBLNK links do. A header that starts
+	// or ends in the middle of a subject word can be missed in skipped blocks.
+	IndexDir string
+	// IndexMaxBytes caps the size of one group's index; older blocks are dropped first.
+	// Zero means no limit.
+	IndexMaxBytes int64
+	// IndexMaxAge drops index blocks older than this, and deletes the index files of
+	// groups not searched for this long. Zero means no limit.
+	IndexMaxAge time.Duration
 }
 
 var (
