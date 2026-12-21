@@ -190,6 +190,24 @@ func (n *callbackNotifier) Enqueue() {
 	}
 }
 
+// EnqueueN schedules n callback executions at once, e.g. for messages the subject
+// index allowed to skip, so progress still reaches the total.
+func (n *callbackNotifier) EnqueueN(count uint64) {
+	if n == nil || count == 0 {
+		return
+	}
+	select {
+	case <-n.ctx.Done():
+		return
+	default:
+	}
+	n.pending.Add(count)
+	select {
+	case n.signal <- struct{}{}:
+	default:
+	}
+}
+
 // Stop stops the worker and flushes pending callbacks.
 func (n *callbackNotifier) Stop() {
 	if n == nil {

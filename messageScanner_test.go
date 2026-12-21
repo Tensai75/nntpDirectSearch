@@ -90,7 +90,7 @@ func TestOverviewReaderDeadlines(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		ds.overviewReader(conn, reader, 1, 0, 0)
+		ds.overviewReader(conn, reader, 1, 0, 0, nil)
 		if elapsed := time.Since(start); elapsed < 800*time.Millisecond || elapsed > 3*time.Second {
 			t.Fatalf("read timeout took %v", elapsed)
 		}
@@ -111,7 +111,7 @@ func TestOverviewReaderDeadlines(t *testing.T) {
 		}
 		done := make(chan struct{})
 		go func() {
-			ds.overviewReader(conn, reader, 1, 1, 0)
+			ds.overviewReader(conn, reader, 1, 1, 0, nil)
 			close(done)
 		}()
 		cancel()
@@ -134,7 +134,7 @@ func TestOverviewReaderDeadlines(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ds.overviewReader(conn, reader, 1, 1, 0)
+		ds.overviewReader(conn, reader, 1, 1, 0, nil)
 		time.Sleep(1100 * time.Millisecond)
 		conn, err = pool.Get(ctx)
 		if err != nil {
@@ -178,7 +178,7 @@ func TestOverviewCommandCancellation(t *testing.T) {
 				if scanner == "boundaries" {
 					ds.boundariesScannerOverview(1, 1)
 				} else {
-					ds.overviewScanner(1, 1, 0)
+					ds.overviewScanner(1, 1, 0, nil)
 				}
 				close(done)
 			}()
@@ -218,7 +218,7 @@ func TestMaybeRestartOverviewScannerDoesNotBlockWhenAllWorkersTimeOutTogether(t 
 	returned := make(chan struct{}, workers)
 	for i := range workers {
 		go func(offset uint) {
-			ds.maybeRestartOverviewScanner(1, 100+offset*10, 200+offset*10, 0)
+			ds.maybeRestartOverviewScanner(1, 100+offset*10, 200+offset*10, 0, nil)
 			returned <- struct{}{}
 		}(uint(i))
 	}
